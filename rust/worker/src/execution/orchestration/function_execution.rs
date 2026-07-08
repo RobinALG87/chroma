@@ -1,5 +1,6 @@
 use std::cell::OnceCell;
 
+use chroma_segment::types::BackfillSignal;
 use chroma_system::System;
 use chroma_types::{AttachedFunction, AttachedFunctionUuid, CollectionUuid, DatabaseName};
 use uuid::Uuid;
@@ -94,10 +95,11 @@ impl FunctionExecutionContext {
                 (success.materialized, success.collection_info)
             }
             LogFetchOrchestratorResponse::RequireFunctionBackfill(backfill) => {
-                if backfill.has_legacy_backfill_signal
+                if matches!(backfill.backfill_signal, BackfillSignal::Legacy)
                     || backfill
-                        .attached_function_ids
-                        .contains(&attached_function_id)
+                        .backfill_signal
+                        .scoped_ids()
+                        .is_some_and(|ids| ids.contains(&attached_function_id))
                 {
                     match Self::fetch_function_input_logs(
                         log_fetch_context,
@@ -121,8 +123,7 @@ impl FunctionExecutionContext {
                 } else {
                     tracing::debug!(
                         attached_function_id = %attached_function_id,
-                        signaled_backfill_function_ids = ?backfill.attached_function_ids,
-                        has_legacy_backfill_signal = backfill.has_legacy_backfill_signal,
+                        backfill_signal = ?backfill.backfill_signal,
                         "Ignoring unrelated function backfill signal during function execution"
                     );
                     (backfill.materialized, backfill.collection_info)

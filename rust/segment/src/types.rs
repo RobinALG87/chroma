@@ -557,6 +557,59 @@ pub struct PartitionedMaterializeLogsResult {
     pub shards: Vec<MaterializeLogsResult>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum BackfillSignal {
+    #[default]
+    None,
+    Legacy,
+    Scoped(HashSet<AttachedFunctionUuid>),
+}
+
+impl BackfillSignal {
+    pub fn has_backfill(&self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    pub fn scoped_ids(&self) -> Option<&HashSet<AttachedFunctionUuid>> {
+        match self {
+            Self::Scoped(ids) => Some(ids),
+            Self::None | Self::Legacy => None,
+        }
+    }
+
+    pub fn add_scoped_id(&mut self, attached_function_id: AttachedFunctionUuid) {
+        match self {
+            Self::None => {
+                let mut ids = HashSet::new();
+                ids.insert(attached_function_id);
+                *self = Self::Scoped(ids);
+            }
+            Self::Scoped(ids) => {
+                ids.insert(attached_function_id);
+            }
+            Self::Legacy => {}
+        }
+    }
+
+    pub fn mark_legacy(&mut self) {
+        *self = Self::Legacy;
+    }
+
+    pub fn merge_from(&mut self, other: &BackfillSignal) {
+        match other {
+            Self::None => {}
+            Self::Legacy => *self = Self::Legacy,
+            Self::Scoped(other_ids) => match self {
+                Self::None => *self = Self::Scoped(other_ids.clone()),
+                Self::Scoped(ids) => {
+                    ids.extend(other_ids.iter().copied());
+                }
+                Self::Legacy => {}
+            },
+        }
+    }
+}
+
 impl PartitionedMaterializeLogsResult {
     pub fn is_empty(&self) -> bool {
         self.shards.is_empty() || self.shards.iter().all(|s| s.is_empty())
@@ -574,15 +627,12 @@ impl PartitionedMaterializeLogsResult {
         self.shards.iter().any(|s| s.has_backfill())
     }
 
-    pub fn backfill_attached_function_ids(&self) -> HashSet<AttachedFunctionUuid> {
-        self.shards
-            .iter()
-            .flat_map(|s| s.backfill_attached_function_ids().iter().copied())
-            .collect()
-    }
-
-    pub fn has_legacy_backfill_signal(&self) -> bool {
-        self.shards.iter().any(|s| s.has_legacy_backfill_signal())
+    pub fn backfill_signal(&self) -> BackfillSignal {
+        let mut signal = BackfillSignal::None;
+        for shard in &self.shards {
+            signal.merge_from(shard.backfill_signal());
+        }
+        signal
     }
 
     pub fn split(
@@ -622,8 +672,7 @@ impl PartitionedMaterializeLogsResult {
 pub struct MaterializeLogsResult {
     pub logs: Chunk<LogRecord>,
     pub materialized: Chunk<MaterializedLogRecord>,
-    pub backfill_attached_function_ids: HashSet<AttachedFunctionUuid>,
-    pub has_legacy_backfill_signal: bool,
+    pub backfill_signal: BackfillSignal,
 }
 
 impl MaterializeLogsResult {
@@ -640,15 +689,11 @@ impl MaterializeLogsResult {
     }
 
     pub fn has_backfill(&self) -> bool {
-        self.has_legacy_backfill_signal || !self.backfill_attached_function_ids.is_empty()
+        self.backfill_signal.has_backfill()
     }
 
-    pub fn backfill_attached_function_ids(&self) -> &HashSet<AttachedFunctionUuid> {
-        &self.backfill_attached_function_ids
-    }
-
-    pub fn has_legacy_backfill_signal(&self) -> bool {
-        self.has_legacy_backfill_signal
+    pub fn backfill_signal(&self) -> &BackfillSignal {
+        &self.backfill_signal
     }
 
     pub fn iter(&'_ self) -> MaterializeLogsResultIter<'_> {
@@ -826,8 +871,7 @@ pub async fn materialize_logs(
         .await?;
     }
 
-    let mut backfill_attached_function_ids = HashSet::new();
-    let mut has_legacy_backfill_signal = false;
+    let mut backfill_signal = BackfillSignal::None;
     // Populate updates to these and fresh records that are being
     // inserted for the first time.
     async {
@@ -841,13 +885,13 @@ pub async fn materialize_logs(
                             if let Ok(attached_function_id) =
                                 AttachedFunctionUuid::from_str(attached_function_id)
                             {
-                                backfill_attached_function_ids.insert(attached_function_id);
+                                backfill_signal.add_scoped_id(attached_function_id);
                             }
                         } else {
-                            has_legacy_backfill_signal = true;
+                            backfill_signal.mark_legacy();
                         }
                     } else {
-                        has_legacy_backfill_signal = true;
+                        backfill_signal.mark_legacy();
                     }
                     continue;
                 }
@@ -1140,8 +1184,7 @@ pub async fn materialize_logs(
     Ok(MaterializeLogsResult {
         logs,
         materialized: Chunk::new(res.into()),
-        backfill_attached_function_ids,
-        has_legacy_backfill_signal,
+        backfill_signal,
     })
 }
 
@@ -1173,8 +1216,7 @@ pub async fn materialize_logs_for_rebuild(
     Ok(MaterializeLogsResult {
         logs,
         materialized: Chunk::new(res.into()),
-        backfill_attached_function_ids: HashSet::new(), // Rebuild path never has backfill
-        has_legacy_backfill_signal: false,              // Rebuild path never has backfill
+        backfill_signal: BackfillSignal::None, // Rebuild path never has backfill
     })
 }
 
