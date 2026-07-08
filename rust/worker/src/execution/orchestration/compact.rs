@@ -18,8 +18,7 @@ use chroma_segment::{
 };
 use chroma_sysdb::SysDb;
 use chroma_system::{
-    wrap, ComponentHandle, Dispatcher, Orchestrator, OrchestratorContext, PanicError, System,
-    TaskError,
+    ComponentHandle, Dispatcher, Orchestrator, OrchestratorContext, PanicError, System, TaskError,
 };
 use chroma_types::{
     AttachedFunctionUuid, Collection, CollectionUuid, JobId, Schema, SegmentFlushInfo, SegmentUuid,
@@ -38,10 +37,7 @@ use super::log_fetch_orchestrator::{
 use super::register_orchestrator::{CollectionRegisterInfo, RegisterOrchestrator};
 
 use crate::execution::{
-    operators::{
-        get_attached_function::{GetAttachedFunctionInput, GetAttachedFunctionOperator},
-        materialize_logs::MaterializeLogOutput,
-    },
+    operators::materialize_logs::MaterializeLogOutput,
     orchestration::{
         apply_logs_orchestrator::ApplyLogsOrchestratorResponse,
         function_execution::{FunctionContext, FunctionInputCollectionData},
@@ -710,84 +706,19 @@ impl CompactionContext {
         })
     }
 
-    async fn stale_attached_function_ids(
-        &mut self,
-    ) -> Result<Vec<AttachedFunctionUuid>, CompactionError> {
-        let collection_info = self.get_collection_info()?;
-        let collection_id = collection_info.collection_id;
-        let log_position = collection_info.collection.log_position;
-
-        // Create the operator and wrap it as a task
-        let operator = Box::new(GetAttachedFunctionOperator::new(
-            self.sysdb.clone(),
-            collection_id,
-        ));
-        let input = GetAttachedFunctionInput {
-            collection_id,
-            attached_function_id: None,
-        };
-
-        // Create a receiver for the task
-        let (receiver, rx) = chroma_system::OneshotMessageReceiver::new();
-
-        // Wrap the operator as a task
-        let task = wrap(
-            operator,
-            input,
-            Box::new(receiver),
-            self.orchestrator_context.task_cancellation_token.clone(),
-        );
-
-        // Send the task to the dispatcher
-        self.dispatcher
-            .send(task, Some(tracing::Span::current()))
-            .await
-            .map_err(|_| {
-                CompactionError::InvariantViolation(
-                    "Failed to send GetAttachedFunction task to dispatcher",
-                )
-            })?;
-
-        // Wait for the result
-        let task_result = rx.await.map_err(|_| {
-            CompactionError::InvariantViolation("Failed to receive GetAttachedFunction task result")
-        })?;
-
-        let output = task_result
-            .into_inner()
-            .map_err(|_| CompactionError::InvariantViolation("GetAttachedFunction task failed"))?;
-
-        let log_position_u64 = log_position.max(0) as u64;
-        let mut stale_function_ids = Vec::new();
-
-        for function in &output.attached_functions {
-            if log_position_u64 < function.completion_offset {
-                return Err(CompactionError::InvariantViolation(
-                    "Log position is less than completion offset",
-                ));
-            }
-
-            if function.completion_offset < log_position_u64 {
-                stale_function_ids.push(function.id);
-            }
-        }
-
-        Ok(stale_function_ids)
-    }
-
     async fn run_backfill_attached_function_workflow(
         &mut self,
+        backfill_function_ids: Vec<AttachedFunctionUuid>,
         database_name: chroma_types::DatabaseName,
         system: System,
     ) -> Result<BackfillResult, CompactionError> {
-        let stale_function_ids = self.stale_attached_function_ids().await?;
-        if stale_function_ids.is_empty() {
+        if backfill_function_ids.is_empty() {
             tracing::debug!("No backfill needed");
             return Ok(BackfillResult::NoBackfillRequired);
         }
 
         tracing::debug!(
-            count = stale_function_ids.len(),
+            count = backfill_function_ids.len(),
             "Attached function backfill needed"
         );
 
@@ -818,7 +749,7 @@ impl CompactionContext {
         };
 
         let mut ran_backfill = false;
-        for attached_function_id in stale_function_ids {
+        for attached_function_id in backfill_function_ids {
             let result = Box::pin(self.run_attached_function_workflow(
                 vec![input_collection_data.clone()],
                 system.clone(),
@@ -844,6 +775,59 @@ impl CompactionContext {
         } else {
             Ok(BackfillResult::NoBackfillRequired)
         }
+    }
+
+    async fn sync_backfill_attached_function_ids(
+        sysdb: &mut SysDb,
+        collection_id: CollectionUuid,
+        signaled_backfill_function_ids: &HashSet<AttachedFunctionUuid>,
+    ) -> Result<Vec<AttachedFunctionUuid>, CompactionError> {
+        if signaled_backfill_function_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let attached_functions =
+            sysdb
+                .list_attached_functions(collection_id)
+                .await
+                .map_err(|_| {
+                    CompactionError::InvariantViolation(
+                        "Failed to resolve attached functions for backfill",
+                    )
+                })?;
+        let resolved_attached_function_count = attached_functions.len();
+
+        let sync_backfill_function_ids = attached_functions
+            .into_iter()
+            .map(chroma_types::AttachedFunction::try_from)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| {
+                CompactionError::InvariantViolation(
+                    "Failed to convert attached functions for backfill",
+                )
+            })?
+            .into_iter()
+            .filter(|attached_function| {
+                signaled_backfill_function_ids.contains(&attached_function.id)
+                    && !attached_function.is_async
+            })
+            .map(|attached_function| attached_function.id)
+            .collect::<Vec<_>>();
+
+        let ignored_backfill_signal_count = signaled_backfill_function_ids
+            .len()
+            .saturating_sub(sync_backfill_function_ids.len());
+        if ignored_backfill_signal_count > 0 {
+            tracing::debug!(
+                collection_id = %collection_id,
+                signaled_backfill_function_ids = ?signaled_backfill_function_ids,
+                resolved_attached_function_count,
+                ignored_backfill_signal_count,
+                "Ignoring backfill signals for functions not considered by inline compaction"
+            );
+        }
+
+        Ok(sync_backfill_function_ids)
     }
 
     pub(crate) async fn run_attached_function_workflow(
@@ -955,27 +939,30 @@ impl CompactionContext {
                     );
                     (backfill.materialized, backfill.collection_info)
                 } else {
-                    // Try to run backfill workflow
-                    let fn_result = Box::pin(self.run_backfill_attached_function_workflow(
-                        database_name.clone(),
-                        system.clone(),
-                    ))
+                    let mut sysdb = self.sysdb.clone();
+                    let sync_backfill_function_ids = Self::sync_backfill_attached_function_ids(
+                        &mut sysdb,
+                        collection_id,
+                        &backfill.attached_function_ids,
+                    )
                     .await?;
 
-                    match fn_result {
-                        BackfillResult::BackfillCompleted => {
-                            // Backfill was needed and completed.
-                            // TODO(tanujnay112): Should we look into just doing the rest of the compaction workflow
-                            // instead of exiting here?
-                            return Ok(CompactionResponse::Success {
-                                job_id: collection_id.into(),
-                            });
-                        }
-                        BackfillResult::NoBackfillRequired => {
-                            // No backfill was needed - reuse the already-fetched logs
-                            (backfill.materialized, backfill.collection_info)
-                        }
+                    if !sync_backfill_function_ids.is_empty() {
+                        Box::pin(self.run_backfill_attached_function_workflow(
+                            sync_backfill_function_ids,
+                            database_name.clone(),
+                            system.clone(),
+                        ))
+                        .await?;
+                    } else {
+                        tracing::debug!(
+                            collection_id = %collection_id,
+                            signaled_backfill_function_ids = ?backfill.attached_function_ids,
+                            "No inline sync function backfill required for this compaction cycle"
+                        );
                     }
+
+                    (backfill.materialized, backfill.collection_info)
                 }
             }
         };
@@ -1168,12 +1155,13 @@ mod tests {
     use chroma_system::{ComponentHandle, Dispatcher, DispatcherConfig, Orchestrator, System};
     use chroma_types::{
         operator::{Filter, Limit, Projection, ProjectionRecord},
-        Collection, CollectionUuid, DocumentExpression, DocumentOperator, MetadataExpression,
-        Operation, OperationRecord, PrimitiveOperator, Segment, SegmentShard, SegmentUuid,
-        UpdateMetadataValue, Where,
+        AttachedFunction, AttachedFunctionUuid, Collection, CollectionUuid, DocumentExpression,
+        DocumentOperator, MetadataExpression, Operation, OperationRecord, PrimitiveOperator,
+        Segment, SegmentShard, SegmentUuid, UpdateMetadataValue, Where,
     };
     use futures::TryStreamExt;
     use regex::Regex;
+    use std::time::SystemTime;
 
     use super::{compact, CompactionContext, CompactionResponse, LogFetchOrchestratorResponse};
     use crate::execution::orchestration::register_orchestrator::CollectionRegisterInfo;
@@ -1304,6 +1292,100 @@ mod tests {
             .into_iter()
             .map(|record| (record.id.clone(), record))
             .collect()
+    }
+
+    #[tokio::test]
+    async fn test_sync_backfill_attached_function_ids_ignores_async_and_unrelated_signals() {
+        let collection_id = CollectionUuid::new();
+        let other_collection_id = CollectionUuid::new();
+        let sync_id = AttachedFunctionUuid::new();
+        let async_id = AttachedFunctionUuid::new();
+        let unrelated_id = AttachedFunctionUuid::new();
+        let missing_id = AttachedFunctionUuid::new();
+
+        let mut test_sysdb = TestSysDb::new();
+        test_sysdb.set_attached_functions(HashMap::from([
+            (
+                collection_id,
+                vec![
+                    AttachedFunction {
+                        id: sync_id,
+                        name: "sync_fn".to_string(),
+                        function_id: uuid::Uuid::new_v4(),
+                        input_collection_id: collection_id,
+                        output_collection_name: "sync_output".to_string(),
+                        output_collection_id: None,
+                        params: None,
+                        tenant_id: "tenant".to_string(),
+                        database_id: "database".to_string(),
+                        last_run: None,
+                        completion_offset: 0,
+                        min_records_for_invocation: 0,
+                        is_deleted: false,
+                        is_async: false,
+                        created_at: SystemTime::UNIX_EPOCH,
+                        updated_at: SystemTime::UNIX_EPOCH,
+                    },
+                    AttachedFunction {
+                        id: async_id,
+                        name: "async_fn".to_string(),
+                        function_id: uuid::Uuid::new_v4(),
+                        input_collection_id: collection_id,
+                        output_collection_name: "async_output".to_string(),
+                        output_collection_id: None,
+                        params: None,
+                        tenant_id: "tenant".to_string(),
+                        database_id: "database".to_string(),
+                        last_run: None,
+                        completion_offset: 0,
+                        min_records_for_invocation: 0,
+                        is_deleted: false,
+                        is_async: true,
+                        created_at: SystemTime::UNIX_EPOCH,
+                        updated_at: SystemTime::UNIX_EPOCH,
+                    },
+                ],
+            ),
+            (
+                other_collection_id,
+                vec![AttachedFunction {
+                    id: unrelated_id,
+                    name: "other_collection_fn".to_string(),
+                    function_id: uuid::Uuid::new_v4(),
+                    input_collection_id: other_collection_id,
+                    output_collection_name: "other_output".to_string(),
+                    output_collection_id: None,
+                    params: None,
+                    tenant_id: "tenant".to_string(),
+                    database_id: "database".to_string(),
+                    last_run: None,
+                    completion_offset: 0,
+                    min_records_for_invocation: 0,
+                    is_deleted: false,
+                    is_async: false,
+                    created_at: SystemTime::UNIX_EPOCH,
+                    updated_at: SystemTime::UNIX_EPOCH,
+                }],
+            ),
+        ]));
+
+        let mut sysdb = SysDb::Test(test_sysdb);
+        let signaled_backfill_function_ids =
+            HashSet::from([sync_id, async_id, unrelated_id, missing_id]);
+
+        let selected = CompactionContext::sync_backfill_attached_function_ids(
+            &mut sysdb,
+            collection_id,
+            &signaled_backfill_function_ids,
+        )
+        .await
+        .expect("Should resolve sync backfill function ids");
+
+        assert_eq!(
+            selected,
+            vec![sync_id],
+            "Only sync functions from the active collection should be backfilled inline"
+        );
     }
 
     #[tokio::test]

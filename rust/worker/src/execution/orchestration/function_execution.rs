@@ -72,6 +72,7 @@ impl FunctionExecutionContext {
 
     async fn fetch_function_input_collection_data(
         compaction_context: CompactionContext,
+        attached_function_id: AttachedFunctionUuid,
         collection_id: CollectionUuid,
         completion_offset: i64,
         database_name: DatabaseName,
@@ -92,25 +93,37 @@ impl FunctionExecutionContext {
             LogFetchOrchestratorResponse::Success(success) => {
                 (success.materialized, success.collection_info)
             }
-            LogFetchOrchestratorResponse::RequireFunctionBackfill(_) => {
-                match Self::fetch_function_input_logs(
-                    log_fetch_context,
-                    collection_id,
-                    database_name,
-                    system,
-                    true,
-                )
-                .await?
+            LogFetchOrchestratorResponse::RequireFunctionBackfill(backfill) => {
+                if backfill
+                    .attached_function_ids
+                    .contains(&attached_function_id)
                 {
-                    LogFetchOrchestratorResponse::Success(success) => {
-                        (success.materialized, success.collection_info)
+                    match Self::fetch_function_input_logs(
+                        log_fetch_context,
+                        collection_id,
+                        database_name,
+                        system,
+                        true,
+                    )
+                    .await?
+                    {
+                        LogFetchOrchestratorResponse::Success(success) => {
+                            (success.materialized, success.collection_info)
+                        }
+                        LogFetchOrchestratorResponse::RequireCompactionOffsetRepair(_)
+                        | LogFetchOrchestratorResponse::RequireFunctionBackfill(_) => {
+                            return Err(CompactionError::InvariantViolation(
+                                "Function execution backfill fetch should only return success",
+                            ));
+                        }
                     }
-                    LogFetchOrchestratorResponse::RequireCompactionOffsetRepair(_)
-                    | LogFetchOrchestratorResponse::RequireFunctionBackfill(_) => {
-                        return Err(CompactionError::InvariantViolation(
-                            "Function execution backfill fetch should only return success",
-                        ));
-                    }
+                } else {
+                    tracing::debug!(
+                        attached_function_id = %attached_function_id,
+                        signaled_backfill_function_ids = ?backfill.attached_function_ids,
+                        "Ignoring unrelated function backfill signal during function execution"
+                    );
+                    (backfill.materialized, backfill.collection_info)
                 }
             }
             LogFetchOrchestratorResponse::RequireCompactionOffsetRepair(_) => {
@@ -175,6 +188,7 @@ impl FunctionExecutionContext {
             input_collection_data.push(
                 Box::pin(Self::fetch_function_input_collection_data(
                     base_context.clone(),
+                    attached_function_id,
                     collection_id,
                     completion_offset,
                     shared_database_name.clone(),
