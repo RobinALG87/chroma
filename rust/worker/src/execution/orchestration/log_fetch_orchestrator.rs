@@ -14,7 +14,7 @@ use chroma_segment::{
     distributed_hnsw::DistributedHNSWSegmentFromSegmentError,
     distributed_spann::SpannSegmentWriterShardError,
     spann_provider::SpannProvider,
-    types::{BackfillSignal, VectorSegmentWriter},
+    types::VectorSegmentWriter,
 };
 use chroma_sysdb::sysdb::SysDb;
 use chroma_system::{
@@ -22,10 +22,11 @@ use chroma_system::{
     Orchestrator, OrchestratorContext, PanicError, TaskError, TaskMessage, TaskResult,
 };
 use chroma_types::{
-    Chunk, CollectionUuid, JobId, LogRecord, MetadataValue, SchemaMismatchError, SegmentFlushInfo,
-    SegmentScope, SegmentShard, SegmentShardError,
+    AttachedFunctionUuid, Chunk, CollectionUuid, JobId, LogRecord, MetadataValue,
+    SchemaMismatchError, SegmentFlushInfo, SegmentScope, SegmentShard, SegmentShardError,
 };
 use opentelemetry::trace::TraceContextExt;
+use std::collections::HashSet;
 use std::sync::{atomic::AtomicU32, Arc};
 use thiserror::Error;
 use tokio::sync::oneshot::{error::RecvError, Sender};
@@ -215,19 +216,22 @@ pub(crate) struct RequireCompactionOffsetRepair {
 pub(crate) struct RequireFunctionBackfill {
     pub materialized: Vec<MaterializeLogOutput>,
     pub collection_info: CollectionCompactInfo,
-    pub backfill_signal: BackfillSignal,
+    pub attached_function_ids: HashSet<AttachedFunctionUuid>,
+    pub has_legacy_backfill_signal: bool,
 }
 
 impl RequireFunctionBackfill {
     pub fn new(
         materialized: Vec<MaterializeLogOutput>,
         collection_info: CollectionCompactInfo,
-        backfill_signal: BackfillSignal,
+        attached_function_ids: HashSet<AttachedFunctionUuid>,
+        has_legacy_backfill_signal: bool,
     ) -> Self {
         Self {
             materialized,
             collection_info,
-            backfill_signal,
+            attached_function_ids,
+            has_legacy_backfill_signal,
         }
     }
 }
@@ -294,7 +298,8 @@ pub(crate) struct LogFetchOrchestrator {
     state: ExecutionState,
     num_uncompleted_materialization_tasks: usize,
     materialized_outputs: Vec<MaterializeLogOutput>,
-    backfill_signal: BackfillSignal,
+    backfill_attached_function_ids: HashSet<AttachedFunctionUuid>,
+    has_legacy_backfill_signal: bool,
 }
 
 #[async_trait]
@@ -411,7 +416,8 @@ impl LogFetchOrchestrator {
             state: ExecutionState::Pending,
             num_uncompleted_materialization_tasks: 0,
             materialized_outputs: Vec::new(),
-            backfill_signal: BackfillSignal::None,
+            backfill_attached_function_ids: HashSet::new(),
+            has_legacy_backfill_signal: false,
         }
     }
 
@@ -1144,8 +1150,9 @@ impl Handler<TaskResult<SourceRecordSegmentV2Output, SourceRecordSegmentV2Error>
         self.num_uncompleted_materialization_tasks = 0;
         for partition in output.partitions {
             if partition.result.has_backfill() {
-                self.backfill_signal
-                    .merge_from(&partition.result.backfill_signal());
+                self.backfill_attached_function_ids
+                    .extend(partition.result.backfill_attached_function_ids());
+                self.has_legacy_backfill_signal |= partition.result.has_legacy_backfill_signal();
             }
 
             if !partition.result.is_empty() {
@@ -1169,13 +1176,18 @@ impl Handler<TaskResult<SourceRecordSegmentV2Output, SourceRecordSegmentV2Error>
         };
 
         let materialized = std::mem::take(&mut self.materialized_outputs);
-        if self.backfill_signal.has_backfill() {
-            let backfill_signal = std::mem::take(&mut self.backfill_signal);
+        if self.has_legacy_backfill_signal || !self.backfill_attached_function_ids.is_empty() {
+            let backfill_attached_function_ids =
+                std::mem::take(&mut self.backfill_attached_function_ids);
+            let has_legacy_backfill_signal = std::mem::take(&mut self.has_legacy_backfill_signal);
             self.terminate_with_result(
-                Ok(
-                    RequireFunctionBackfill::new(materialized, collection_info, backfill_signal)
-                        .into(),
-                ),
+                Ok(RequireFunctionBackfill::new(
+                    materialized,
+                    collection_info,
+                    backfill_attached_function_ids,
+                    has_legacy_backfill_signal,
+                )
+                .into()),
                 ctx,
             )
             .await;
@@ -1220,8 +1232,9 @@ impl Handler<TaskResult<MaterializeLogOutput, MaterializeLogOperatorError>>
         };
 
         if output.result.has_backfill() {
-            self.backfill_signal
-                .merge_from(&output.result.backfill_signal());
+            self.backfill_attached_function_ids
+                .extend(output.result.backfill_attached_function_ids());
+            self.has_legacy_backfill_signal |= output.result.has_legacy_backfill_signal();
         }
 
         if !output.result.is_empty() {
@@ -1244,13 +1257,17 @@ impl Handler<TaskResult<MaterializeLogOutput, MaterializeLogOperatorError>>
             };
 
             let materialized = std::mem::take(&mut self.materialized_outputs);
-            if self.backfill_signal.has_backfill() {
-                let backfill_signal = std::mem::take(&mut self.backfill_signal);
+            if self.has_legacy_backfill_signal || !self.backfill_attached_function_ids.is_empty() {
+                let backfill_attached_function_ids =
+                    std::mem::take(&mut self.backfill_attached_function_ids);
+                let has_legacy_backfill_signal =
+                    std::mem::take(&mut self.has_legacy_backfill_signal);
                 self.terminate_with_result(
                     Ok(RequireFunctionBackfill::new(
                         materialized,
                         collection_info,
-                        backfill_signal,
+                        backfill_attached_function_ids,
+                        has_legacy_backfill_signal,
                     )
                     .into()),
                     ctx,

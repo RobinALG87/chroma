@@ -3,8 +3,7 @@ use async_trait::async_trait;
 use chroma_error::{ChromaError, ErrorCodes};
 use chroma_segment::blockfile_record::RecordSegmentReaderShard;
 use chroma_segment::types::{
-    materialize_logs_for_rebuild, BackfillSignal, MaterializeLogsResult,
-    PartitionedMaterializeLogsResult,
+    materialize_logs_for_rebuild, MaterializeLogsResult, PartitionedMaterializeLogsResult,
 };
 use chroma_system::Operator;
 use chroma_types::{Chunk, LogRecord, Operation, OperationRecord};
@@ -86,7 +85,8 @@ impl Operator<SourceRecordSegmentV2Input, SourceRecordSegmentV2Output>
         let empty_shard = || MaterializeLogsResult {
             logs: Chunk::new(Vec::new().into()),
             materialized: Chunk::new(Vec::new().into()),
-            backfill_signal: BackfillSignal::None,
+            backfill_attached_function_ids: std::collections::HashSet::new(),
+            has_legacy_backfill_signal: false,
         };
         let build_partition = |materialized: MaterializeLogsResult| {
             let shards = (0..self.shard_count)

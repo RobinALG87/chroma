@@ -14,7 +14,7 @@ use chroma_segment::{
     blockfile_record::{RecordSegmentReader, RecordSegmentWriter},
     bloom_filter::BloomFilterManager,
     spann_provider::SpannProvider,
-    types::{BackfillSignal, ChromaSegmentWriter, VectorSegmentWriter},
+    types::{ChromaSegmentWriter, VectorSegmentWriter},
 };
 use chroma_sysdb::SysDb;
 use chroma_system::{
@@ -793,9 +793,10 @@ impl CompactionContext {
     async fn resolve_backfill_functions(
         sysdb: &mut SysDb,
         collection_id: CollectionUuid,
-        backfill_signal: &BackfillSignal,
+        signaled_backfill_function_ids: &HashSet<AttachedFunctionUuid>,
+        has_legacy_backfill_signal: bool,
     ) -> Result<ResolvedBackfillFunctions, CompactionError> {
-        if !backfill_signal.has_backfill() {
+        if signaled_backfill_function_ids.is_empty() && !has_legacy_backfill_signal {
             return Ok(ResolvedBackfillFunctions {
                 sync_backfill_function_ids: Vec::new(),
                 async_attached_function_id: None,
@@ -832,29 +833,20 @@ impl CompactionContext {
             .into_iter()
             .filter(|attached_function| {
                 !attached_function.is_async
-                    && match backfill_signal {
-                        BackfillSignal::None => false,
-                        BackfillSignal::Legacy => true,
-                        BackfillSignal::Scoped(signaled_backfill_function_ids) => {
-                            signaled_backfill_function_ids.contains(&attached_function.id)
-                        }
-                    }
+                    && (has_legacy_backfill_signal
+                        || signaled_backfill_function_ids.contains(&attached_function.id))
             })
             .map(|attached_function| attached_function.id)
             .collect::<Vec<_>>();
 
-        let ignored_backfill_signal_count = backfill_signal
-            .scoped_ids()
-            .map(|signaled_backfill_function_ids| {
-                signaled_backfill_function_ids
-                    .len()
-                    .saturating_sub(sync_backfill_function_ids.len())
-            })
-            .unwrap_or(0);
-        if matches!(backfill_signal, BackfillSignal::Legacy) || ignored_backfill_signal_count > 0 {
+        let ignored_backfill_signal_count = signaled_backfill_function_ids
+            .len()
+            .saturating_sub(sync_backfill_function_ids.len());
+        if has_legacy_backfill_signal || ignored_backfill_signal_count > 0 {
             tracing::debug!(
                 collection_id = %collection_id,
-                backfill_signal = ?backfill_signal,
+                signaled_backfill_function_ids = ?signaled_backfill_function_ids,
+                has_legacy_backfill_signal,
                 resolved_attached_function_count,
                 ignored_backfill_signal_count,
                 "Ignoring backfill signals for functions not considered by inline compaction"
@@ -997,7 +989,8 @@ impl CompactionContext {
                     let resolved_backfill_functions = Self::resolve_backfill_functions(
                         &mut sysdb,
                         collection_id,
-                        &backfill.backfill_signal,
+                        &backfill.attached_function_ids,
+                        backfill.has_legacy_backfill_signal,
                     )
                     .await?;
                     let sync_backfill_ran = !resolved_backfill_functions
@@ -1240,8 +1233,8 @@ mod tests {
     use std::time::SystemTime;
 
     use super::{
-        compact, BackfillSignal, CompactionContext, CompactionResponse,
-        LogFetchOrchestratorResponse, NormalAttachedFunctionWorkflow,
+        compact, CompactionContext, CompactionResponse, LogFetchOrchestratorResponse,
+        NormalAttachedFunctionWorkflow,
     };
     use crate::execution::orchestration::register_orchestrator::CollectionRegisterInfo;
 
@@ -1455,7 +1448,8 @@ mod tests {
         let resolved = CompactionContext::resolve_backfill_functions(
             &mut sysdb,
             collection_id,
-            &BackfillSignal::Scoped(signaled_backfill_function_ids),
+            &signaled_backfill_function_ids,
+            false,
         )
         .await
         .expect("Should resolve backfill functions");
@@ -1552,7 +1546,8 @@ mod tests {
         let resolved = CompactionContext::resolve_backfill_functions(
             &mut sysdb,
             collection_id,
-            &BackfillSignal::Legacy,
+            &HashSet::new(),
+            true,
         )
         .await
         .expect("Should resolve legacy backfill functions");
