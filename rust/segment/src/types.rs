@@ -581,6 +581,10 @@ impl PartitionedMaterializeLogsResult {
             .collect()
     }
 
+    pub fn has_legacy_backfill_signal(&self) -> bool {
+        self.shards.iter().any(|s| s.has_legacy_backfill_signal())
+    }
+
     pub fn split(
         &self,
         pivot_offset_id: u32,
@@ -619,6 +623,7 @@ pub struct MaterializeLogsResult {
     pub logs: Chunk<LogRecord>,
     pub materialized: Chunk<MaterializedLogRecord>,
     pub backfill_attached_function_ids: HashSet<AttachedFunctionUuid>,
+    pub has_legacy_backfill_signal: bool,
 }
 
 impl MaterializeLogsResult {
@@ -635,11 +640,15 @@ impl MaterializeLogsResult {
     }
 
     pub fn has_backfill(&self) -> bool {
-        !self.backfill_attached_function_ids.is_empty()
+        self.has_legacy_backfill_signal || !self.backfill_attached_function_ids.is_empty()
     }
 
     pub fn backfill_attached_function_ids(&self) -> &HashSet<AttachedFunctionUuid> {
         &self.backfill_attached_function_ids
+    }
+
+    pub fn has_legacy_backfill_signal(&self) -> bool {
+        self.has_legacy_backfill_signal
     }
 
     pub fn iter(&'_ self) -> MaterializeLogsResultIter<'_> {
@@ -818,6 +827,7 @@ pub async fn materialize_logs(
     }
 
     let mut backfill_attached_function_ids = HashSet::new();
+    let mut has_legacy_backfill_signal = false;
     // Populate updates to these and fresh records that are being
     // inserted for the first time.
     async {
@@ -833,7 +843,11 @@ pub async fn materialize_logs(
                             {
                                 backfill_attached_function_ids.insert(attached_function_id);
                             }
+                        } else {
+                            has_legacy_backfill_signal = true;
                         }
+                    } else {
+                        has_legacy_backfill_signal = true;
                     }
                     continue;
                 }
@@ -1127,6 +1141,7 @@ pub async fn materialize_logs(
         logs,
         materialized: Chunk::new(res.into()),
         backfill_attached_function_ids,
+        has_legacy_backfill_signal,
     })
 }
 
@@ -1159,6 +1174,7 @@ pub async fn materialize_logs_for_rebuild(
         logs,
         materialized: Chunk::new(res.into()),
         backfill_attached_function_ids: HashSet::new(), // Rebuild path never has backfill
+        has_legacy_backfill_signal: false,              // Rebuild path never has backfill
     })
 }
 

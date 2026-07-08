@@ -94,9 +94,10 @@ impl FunctionExecutionContext {
                 (success.materialized, success.collection_info)
             }
             LogFetchOrchestratorResponse::RequireFunctionBackfill(backfill) => {
-                if backfill
-                    .attached_function_ids
-                    .contains(&attached_function_id)
+                if backfill.has_legacy_backfill_signal
+                    || backfill
+                        .attached_function_ids
+                        .contains(&attached_function_id)
                 {
                     match Self::fetch_function_input_logs(
                         log_fetch_context,
@@ -121,6 +122,7 @@ impl FunctionExecutionContext {
                     tracing::debug!(
                         attached_function_id = %attached_function_id,
                         signaled_backfill_function_ids = ?backfill.attached_function_ids,
+                        has_legacy_backfill_signal = backfill.has_legacy_backfill_signal,
                         "Ignoring unrelated function backfill signal during function execution"
                     );
                     (backfill.materialized, backfill.collection_info)

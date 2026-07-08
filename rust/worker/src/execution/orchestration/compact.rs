@@ -165,6 +165,19 @@ pub enum BackfillResult {
     NoBackfillRequired,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NormalAttachedFunctionWorkflow {
+    RunAll,
+    RunOnly(AttachedFunctionUuid),
+    Skip,
+}
+
+#[derive(Debug)]
+struct ResolvedBackfillFunctions {
+    sync_backfill_function_ids: Vec<AttachedFunctionUuid>,
+    async_attached_function_id: Option<AttachedFunctionUuid>,
+}
+
 #[derive(Debug)]
 pub struct CompactionContext {
     pub collection_info: OnceCell<CollectionCompactInfo>,
@@ -777,13 +790,17 @@ impl CompactionContext {
         }
     }
 
-    async fn sync_backfill_attached_function_ids(
+    async fn resolve_backfill_functions(
         sysdb: &mut SysDb,
         collection_id: CollectionUuid,
         signaled_backfill_function_ids: &HashSet<AttachedFunctionUuid>,
-    ) -> Result<Vec<AttachedFunctionUuid>, CompactionError> {
-        if signaled_backfill_function_ids.is_empty() {
-            return Ok(Vec::new());
+        has_legacy_backfill_signal: bool,
+    ) -> Result<ResolvedBackfillFunctions, CompactionError> {
+        if signaled_backfill_function_ids.is_empty() && !has_legacy_backfill_signal {
+            return Ok(ResolvedBackfillFunctions {
+                sync_backfill_function_ids: Vec::new(),
+                async_attached_function_id: None,
+            });
         }
 
         let attached_functions =
@@ -797,7 +814,7 @@ impl CompactionContext {
                 })?;
         let resolved_attached_function_count = attached_functions.len();
 
-        let sync_backfill_function_ids = attached_functions
+        let attached_functions = attached_functions
             .into_iter()
             .map(chroma_types::AttachedFunction::try_from)
             .collect::<Result<Vec<_>, _>>()
@@ -805,11 +822,19 @@ impl CompactionContext {
                 CompactionError::InvariantViolation(
                     "Failed to convert attached functions for backfill",
                 )
-            })?
+            })?;
+
+        let async_attached_function_id = attached_functions
+            .iter()
+            .find(|attached_function| attached_function.is_async)
+            .map(|attached_function| attached_function.id);
+
+        let sync_backfill_function_ids = attached_functions
             .into_iter()
             .filter(|attached_function| {
-                signaled_backfill_function_ids.contains(&attached_function.id)
-                    && !attached_function.is_async
+                !attached_function.is_async
+                    && (has_legacy_backfill_signal
+                        || signaled_backfill_function_ids.contains(&attached_function.id))
             })
             .map(|attached_function| attached_function.id)
             .collect::<Vec<_>>();
@@ -817,17 +842,37 @@ impl CompactionContext {
         let ignored_backfill_signal_count = signaled_backfill_function_ids
             .len()
             .saturating_sub(sync_backfill_function_ids.len());
-        if ignored_backfill_signal_count > 0 {
+        if has_legacy_backfill_signal || ignored_backfill_signal_count > 0 {
             tracing::debug!(
                 collection_id = %collection_id,
                 signaled_backfill_function_ids = ?signaled_backfill_function_ids,
+                has_legacy_backfill_signal,
                 resolved_attached_function_count,
                 ignored_backfill_signal_count,
                 "Ignoring backfill signals for functions not considered by inline compaction"
             );
         }
 
-        Ok(sync_backfill_function_ids)
+        Ok(ResolvedBackfillFunctions {
+            sync_backfill_function_ids,
+            async_attached_function_id,
+        })
+    }
+
+    fn normal_attached_function_workflow_after_backfill(
+        sync_backfill_ran: bool,
+        async_attached_function_id: Option<AttachedFunctionUuid>,
+    ) -> NormalAttachedFunctionWorkflow {
+        if !sync_backfill_ran {
+            return NormalAttachedFunctionWorkflow::RunAll;
+        }
+
+        match async_attached_function_id {
+            Some(attached_function_id) => {
+                NormalAttachedFunctionWorkflow::RunOnly(attached_function_id)
+            }
+            None => NormalAttachedFunctionWorkflow::Skip,
+        }
     }
 
     pub(crate) async fn run_attached_function_workflow(
@@ -919,6 +964,7 @@ impl CompactionContext {
             .run_get_logs(collection_id, database_name.clone(), system.clone(), false)
             .await?;
 
+        let mut normal_attached_function_workflow = NormalAttachedFunctionWorkflow::RunAll;
         let (log_fetch_records, collection_info) = match result {
             LogFetchOrchestratorResponse::Success(success) => {
                 (success.materialized, success.collection_info)
@@ -940,27 +986,31 @@ impl CompactionContext {
                     (backfill.materialized, backfill.collection_info)
                 } else {
                     let mut sysdb = self.sysdb.clone();
-                    let sync_backfill_function_ids = Self::sync_backfill_attached_function_ids(
+                    let resolved_backfill_functions = Self::resolve_backfill_functions(
                         &mut sysdb,
                         collection_id,
                         &backfill.attached_function_ids,
+                        backfill.has_legacy_backfill_signal,
                     )
                     .await?;
+                    let sync_backfill_ran = !resolved_backfill_functions
+                        .sync_backfill_function_ids
+                        .is_empty();
 
-                    if !sync_backfill_function_ids.is_empty() {
+                    if sync_backfill_ran {
                         Box::pin(self.run_backfill_attached_function_workflow(
-                            sync_backfill_function_ids,
+                            resolved_backfill_functions.sync_backfill_function_ids,
                             database_name.clone(),
                             system.clone(),
                         ))
                         .await?;
-                    } else {
-                        tracing::debug!(
-                            collection_id = %collection_id,
-                            signaled_backfill_function_ids = ?backfill.attached_function_ids,
-                            "No inline sync function backfill required for this compaction cycle"
-                        );
                     }
+
+                    normal_attached_function_workflow =
+                        Self::normal_attached_function_workflow_after_backfill(
+                            sync_backfill_ran,
+                            resolved_backfill_functions.async_attached_function_id,
+                        );
 
                     (backfill.materialized, backfill.collection_info)
                 }
@@ -988,13 +1038,32 @@ impl CompactionContext {
                 tracing::info!("Skipping attached function workflow for disabled collection");
                 Ok(None)
             } else {
-                Box::pin(self_clone_fn.run_attached_function_workflow(
-                    vec![function_input_collection_data],
-                    system_clone_fn,
-                    false,
-                    None,
-                ))
-                .await
+                match normal_attached_function_workflow {
+                    NormalAttachedFunctionWorkflow::RunAll => {
+                        Box::pin(self_clone_fn.run_attached_function_workflow(
+                            vec![function_input_collection_data],
+                            system_clone_fn,
+                            false,
+                            None,
+                        ))
+                        .await
+                    }
+                    NormalAttachedFunctionWorkflow::RunOnly(attached_function_id) => {
+                        Box::pin(self_clone_fn.run_attached_function_workflow(
+                            vec![function_input_collection_data],
+                            system_clone_fn,
+                            false,
+                            Some(attached_function_id),
+                        ))
+                        .await
+                    }
+                    NormalAttachedFunctionWorkflow::Skip => {
+                        tracing::debug!(
+                            "Skipping normal attached function workflow after inline sync backfill"
+                        );
+                        Ok(None)
+                    }
+                }
             }
         };
 
@@ -1163,7 +1232,10 @@ mod tests {
     use regex::Regex;
     use std::time::SystemTime;
 
-    use super::{compact, CompactionContext, CompactionResponse, LogFetchOrchestratorResponse};
+    use super::{
+        compact, CompactionContext, CompactionResponse, LogFetchOrchestratorResponse,
+        NormalAttachedFunctionWorkflow,
+    };
     use crate::execution::orchestration::register_orchestrator::CollectionRegisterInfo;
 
     #[cfg(test)]
@@ -1295,7 +1367,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_sync_backfill_attached_function_ids_ignores_async_and_unrelated_signals() {
+    async fn test_resolve_backfill_functions_ignores_async_and_unrelated_scoped_signals() {
         let collection_id = CollectionUuid::new();
         let other_collection_id = CollectionUuid::new();
         let sync_id = AttachedFunctionUuid::new();
@@ -1373,18 +1445,122 @@ mod tests {
         let signaled_backfill_function_ids =
             HashSet::from([sync_id, async_id, unrelated_id, missing_id]);
 
-        let selected = CompactionContext::sync_backfill_attached_function_ids(
+        let resolved = CompactionContext::resolve_backfill_functions(
             &mut sysdb,
             collection_id,
             &signaled_backfill_function_ids,
+            false,
         )
         .await
-        .expect("Should resolve sync backfill function ids");
+        .expect("Should resolve backfill functions");
 
         assert_eq!(
-            selected,
+            resolved.sync_backfill_function_ids,
             vec![sync_id],
             "Only sync functions from the active collection should be backfilled inline"
+        );
+        assert_eq!(
+            resolved.async_attached_function_id,
+            Some(async_id),
+            "The async function should still be available for the normal queueing path"
+        );
+    }
+
+    #[test]
+    fn test_normal_attached_function_workflow_after_backfill_skips_sync_rerun() {
+        let async_id = AttachedFunctionUuid::new();
+
+        assert_eq!(
+            CompactionContext::normal_attached_function_workflow_after_backfill(
+                false,
+                Some(async_id)
+            ),
+            NormalAttachedFunctionWorkflow::RunAll,
+            "Without inline sync backfill we should keep the normal workflow unchanged"
+        );
+        assert_eq!(
+            CompactionContext::normal_attached_function_workflow_after_backfill(
+                true,
+                Some(async_id)
+            ),
+            NormalAttachedFunctionWorkflow::RunOnly(async_id),
+            "After inline sync backfill we should only queue the async function"
+        );
+        assert_eq!(
+            CompactionContext::normal_attached_function_workflow_after_backfill(true, None),
+            NormalAttachedFunctionWorkflow::Skip,
+            "After inline sync backfill with no async function we should skip the normal function workflow"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_resolve_backfill_functions_legacy_signal_selects_all_sync_functions() {
+        let collection_id = CollectionUuid::new();
+        let sync_id = AttachedFunctionUuid::new();
+        let async_id = AttachedFunctionUuid::new();
+
+        let mut test_sysdb = TestSysDb::new();
+        test_sysdb.set_attached_functions(HashMap::from([(
+            collection_id,
+            vec![
+                AttachedFunction {
+                    id: sync_id,
+                    name: "sync_fn".to_string(),
+                    function_id: uuid::Uuid::new_v4(),
+                    input_collection_id: collection_id,
+                    output_collection_name: "sync_output".to_string(),
+                    output_collection_id: None,
+                    params: None,
+                    tenant_id: "tenant".to_string(),
+                    database_id: "database".to_string(),
+                    last_run: None,
+                    completion_offset: 0,
+                    min_records_for_invocation: 0,
+                    is_deleted: false,
+                    is_async: false,
+                    created_at: SystemTime::UNIX_EPOCH,
+                    updated_at: SystemTime::UNIX_EPOCH,
+                },
+                AttachedFunction {
+                    id: async_id,
+                    name: "async_fn".to_string(),
+                    function_id: uuid::Uuid::new_v4(),
+                    input_collection_id: collection_id,
+                    output_collection_name: "async_output".to_string(),
+                    output_collection_id: None,
+                    params: None,
+                    tenant_id: "tenant".to_string(),
+                    database_id: "database".to_string(),
+                    last_run: None,
+                    completion_offset: 0,
+                    min_records_for_invocation: 0,
+                    is_deleted: false,
+                    is_async: true,
+                    created_at: SystemTime::UNIX_EPOCH,
+                    updated_at: SystemTime::UNIX_EPOCH,
+                },
+            ],
+        )]));
+
+        let mut sysdb = SysDb::Test(test_sysdb);
+        let resolved = CompactionContext::resolve_backfill_functions(
+            &mut sysdb,
+            collection_id,
+            &HashSet::new(),
+            true,
+        )
+        .await
+        .expect("Should resolve legacy backfill functions");
+
+        assert_eq!(
+            resolved.sync_backfill_function_ids,
+            vec![sync_id],
+            "Legacy unscoped backfill should still catch up sync functions"
+        );
+        assert_eq!(
+            resolved.async_attached_function_id,
+            Some(async_id),
+            "Legacy backfill should preserve the async queue target for the normal workflow"
         );
     }
 
